@@ -281,7 +281,11 @@ export default async function handler(req, res) {
 
   if (!JWT_SECRET || JWT_SECRET.length < 32 || !ADMINS.length) {
     console.error("JWT_SECRET (32 حرف على الأقل) و ADMIN_EMAIL لازم يكونوا مضبوطين في متغيرات البيئة");
-    return res.status(500).json({ message: "إعداد السيرفر ناقص" });
+    const missing = [];
+    if (!JWT_SECRET) missing.push("JWT_SECRET");
+    else if (JWT_SECRET.length < 32) missing.push("JWT_SECRET (أقصر من 32 حرف)");
+    if (!ADMINS.length) missing.push("ADMIN_EMAIL");
+    return res.status(500).json({ message: "إعداد السيرفر ناقص: " + missing.join(" و ") });
   }
 
   let body = req.body;
@@ -317,10 +321,14 @@ export default async function handler(req, res) {
     let decoded;
     try {
       decoded = await getAuth().verifyIdToken(idToken, true);
-    } catch {
-      await logAdmin("login_failed", "unknown", { ip });
+    } catch (e) {
+      console.error("verifyIdToken failed:", e.code, e.message); // يظهر في Vercel Logs
+      await logAdmin("login_failed", "unknown", { ip, code: e.code || "" });
       await alertAdmin("failed", "unknown", ip);
-      return res.status(401).json({ message: "بيانات الدخول غير صحيحة" });
+      const msg = e.code === "auth/id-token-revoked"
+        ? "انتهت صلاحية الدخول السابقة، سجّل الدخول من جديد"
+        : "السيرفر لم يقبل حساب Firebase. تأكد أن FIREBASE_ADMIN_KEY لنفس مشروع am--rewards (الكود: " + (e.code || "unknown") + ")";
+      return res.status(401).json({ message: msg });
     }
 
     const email = (decoded.email || "").toLowerCase();
