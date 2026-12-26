@@ -75,7 +75,8 @@ async function getStats() {
 
 
 /* ================= مراجعة العقارات ================= */
-const PROP_ACTIONS = new Set(["getPending", "approve", "reject", "edit", "delete", "approveEdit", "rejectEdit"]);
+const PROP_ACTIONS = new Set(["getPending", "approve", "reject", "edit", "delete", "approveEdit", "rejectEdit", "list", "deleteEdit", "get_admin_properties", "approve_edit", "reject_edit", "delete_edit"]);
+const ALIAS = { get_admin_properties: "list", approve_edit: "approveEdit", reject_edit: "rejectEdit", delete_edit: "deleteEdit" };
 // الحقول المسموح بتعديلها (لا يمكن تغيير المالك أو الحالة أو تاريخ الإنشاء من هنا)
 const BASE_FIELDS = ["title", "description", "price", "area", "governorate", "city", "district", "propertyType", "purpose", "rooms", "bathrooms", "floor", "buildingFloors", "constructionYear", "finishing", "electricityCard", "waterCard", "landType", "paymentMethod", "downPayment", "installmentYears", "leaseDuration", "rentCycle", "furnishing", "isHidden", "availability"];
 const RICH_FIELDS = ["images", "coverImage", "video", "location", "hasCoordinates", "features"];
@@ -88,9 +89,11 @@ const millis = (t) => (t && typeof t.toMillis === "function" ? t.toMillis() : 0)
 async function adminFrom(req, body) {
   const s = getSession(req);
   if (s) return { uid: s.uid, email: s.email };
-  if (typeof body.idToken === "string") {
+  const bearer = (req.headers.authorization || "").startsWith("Bearer ") ? req.headers.authorization.slice(7) : "";
+  const tok = typeof body.idToken === "string" ? body.idToken : bearer;
+  if (tok) {
     try {
-      const d = await getAuth().verifyIdToken(body.idToken);
+      const d = await getAuth().verifyIdToken(tok);
       if (d.admin === true && ADMINS.includes((d.email || "").toLowerCase())) return { uid: d.uid, email: d.email };
     } catch { /* تجاهل */ }
   }
@@ -115,7 +118,16 @@ function contentFrom(data) {
   return c;
 }
 
+// تحويل Timestamp إلى نص ISO قبل الإرسال للمتصفح
+function ser(v) {
+  if (v && typeof v.toDate === "function") return v.toDate().toISOString();
+  if (Array.isArray(v)) return v.map(ser);
+  if (v && typeof v === "object") { const o = {}; for (const k of Object.keys(v)) o[k] = ser(v[k]); return o; }
+  return v;
+}
+
 async function propertyAction(action, b, admin) {
+  action = ALIAS[action] || action;
   const db = adminDb(), props = db.collection("properties"), edits = db.collection("property_edit_requests");
   const now = FieldValue.serverTimestamp();
   const pendingEditFor = async (id) => {
@@ -154,6 +166,45 @@ async function propertyAction(action, b, admin) {
     return [200, { success: true, message: "تم رفض التعديل وبقي الإعلان بحالته السابقة" }];
   }
 
+  if (action === "list") {
+    const status = str(b.status, 30) || "pending";
+    const [cPend, cApp, cRej, cEditP, cEditA] = await Promise.all([
+      count(props.where("status", "==", "pending")), count(props.where("status", "==", "approved")), count(props.where("status", "==", "rejected")),
+      count(edits.where("status", "==", "pending")), count(edits.where("status", "==", "approved")),
+    ]);
+    const stats = { pending: Math.max(0, cPend - cEditP), approved: cApp, rejected: cRej, edit_requests: cEditP, approved_edits: cEditA };
+
+    let docs;
+    if (status === "edit_requests") docs = (await edits.where("status", "==", "pending").limit(200).get()).docs;
+    else if (status === "approved_edits") docs = (await edits.where("status", "==", "approved").limit(100).get()).docs;
+    else if (["pending", "approved", "rejected"].includes(status)) docs = (await props.where("status", "==", status).limit(300).get()).docs;
+    else return [400, { error: "حالة غير معروفة" }];
+
+    let items = docs.map((d) => ({ id: d.id, ...d.data() }));
+    if (status === "pending") { // العقارات اللي عليها طلب تعديل تظهر في قائمة طلبات التعديل فقط
+      const ep = await edits.where("status", "==", "pending").limit(300).get();
+      const withEdit = new Set(ep.docs.map((x) => x.data().propertyId));
+      items = items.filter((x) => !withEdit.has(x.id));
+    }
+    // بيانات تواصل المالك تُقرأ من وثيقة المستخدم (لا تُخزَّن في الإعلان)
+    const ownerIds = [...new Set(items.map((x) => x.ownerId).filter(Boolean))];
+    const owners = new Map();
+    if (ownerIds.length) (await db.getAll(...ownerIds.map((id) => db.collection("users").doc(id)))).forEach((u) => { if (u.exists) owners.set(u.id, u.data()); });
+    items = items.map((x) => { const o = owners.get(x.ownerId) || {}; return { ...x, ownerName: x.ownerName || o.name || "", ownerPhone: o.phone || x.ownerPhone || "", ownerEmail: o.email || "" }; });
+    items.sort((a, c) => millis(c.createdAt) - millis(a.createdAt));
+    return [200, { success: true, properties: ser(items), stats }];
+  }
+
+  if (action === "deleteEdit") {
+    const id = str(b.requestId, 100);
+    if (!id) return [400, { error: "requestId مطلوب" }];
+    const eDoc = await edits.doc(id).get();
+    if (!eDoc.exists) return [404, { error: "طلب التعديل غير موجود" }];
+    if (eDoc.data().status === "pending") await rejectEdit(eDoc, "ألغى المشرف طلب التعديل"); // نرجّع العقار لحالته السابقة قبل الحذف
+    await eDoc.ref.delete();
+    return [200, { success: true, message: "تم حذف طلب التعديل" }];
+  }
+
   if (action === "getPending") {
     // بدون orderBy حتى لا نحتاج فهرس مركّب؛ الترتيب هنا
     const [ps, es] = await Promise.all([
@@ -176,7 +227,7 @@ async function propertyAction(action, b, admin) {
     const eDoc = await edits.doc(id).get();
     if (!eDoc.exists || eDoc.data().status !== "pending") return [404, { error: "طلب التعديل غير موجود أو تمت مراجعته" }];
     if (action === "approveEdit") return applyEdit(eDoc);
-    const reason = str(b.rejectReason);
+    const reason = str(b.rejectReason || b.reason);
     return reason ? rejectEdit(eDoc, reason) : [400, { error: "اكتب سبب الرفض" }];
   }
 
@@ -193,7 +244,7 @@ async function propertyAction(action, b, admin) {
   }
 
   if (action === "reject") {
-    const reason = str(b.rejectReason);
+    const reason = str(b.rejectReason || b.reason);
     if (!reason) return [400, { error: "اكتب سبب الرفض" }];
     const e = await pendingEditFor(id);
     if (e) return rejectEdit(e, reason);
@@ -313,7 +364,7 @@ export default async function handler(req, res) {
     if (!admin) return res.status(401).json({ error: "غير مصرح" });
     try {
       const [status, payload] = await propertyAction(action, body, admin);
-      if (status === 200 && action !== "getPending") await logAdmin("property_" + action, admin.email, { ip, propertyId: body.propertyId || body.requestId || "" });
+      if (status === 200 && !["getPending", "list", "get_admin_properties"].includes(action)) await logAdmin("property_" + action, admin.email, { ip, propertyId: body.propertyId || body.requestId || "" });
       return res.status(status).json(payload);
     } catch (e) {
       console.error("property action error:", action, e);
